@@ -1,0 +1,1608 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+	<title>three.js webgl - FBX loader</title>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
+	<link type="text/css" rel="stylesheet" href="main.css">
+</head>
+
+<body>
+	<div id="audio-overlay">
+		<div id="audio-button">Clic para Iniciar la Escena (y el Audio)<br>WASD para Mover</div>
+	</div>
+	<div id="info">
+		<a href="https://threejs.org" target="_blank" rel="noopener">three.js</a> - FBXLoader<br />
+		Character and animation from <a href="https://www.mixamo.com/" target="_blank" rel="noopener">Mixamo</a>
+	</div>
+	<div id="danceMenu"
+		style="display:none;position:fixed;bottom:50%;left:50%;transform:translate(-50%,50%);width:300px;height:300px;border-radius:50%;background:rgba(0,0,0,0.5);display:flex;justify-content:center;align-items:center;flex-wrap:wrap;gap:10px;">
+	</div>
+	<div id="crosshair"></div>
+	<div id="ui-container">
+		<div id="round-display"></div>
+		<div id="ammo-display"></div>
+	</div>
+
+
+	<script type="importmap">
+            {
+                "imports": {
+                    "three": "../build/three.module.js",
+                    "three/addons/": "./jsm/"
+                }
+            }
+        </script>
+
+	<script type="module">
+		import * as THREE from 'three';
+
+		import Stats from 'three/addons/libs/stats.module.js';
+
+		import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+		import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
+		import { GUI } from 'three/addons/libs/lil-gui.module.min.js';
+
+		// ---------------------------------------------------------------------
+		import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+		import { Audio, AudioListener, AudioLoader } from 'three';
+		// ---------------------------------------------------------------------
+
+		const manager = new THREE.LoadingManager();
+
+		let camera, scene, renderer, stats, object, loader, guiMorphsFolder;
+		let mixer;
+		let controls;
+
+		const dashDistance = 100;     		// distancia del dash
+		const dashCooldown = 0.3;    		// segundos para volver a usar dash
+		let canDash = true;          		// control de cooldown
+
+		// ======== Variables de salto ========
+		let isJumping = false;
+		let velocityY = 0;
+		const gravity = -1200;     			// gravedad (ajustable)
+		const jumpStrength = 500; 	 		// fuerza del salto
+
+		let isFirstPerson = false;          // modo de cámara actual
+		let cameraOffset = new THREE.Vector3(0, 150, -300); // distancia de cámara en 3ra persona
+		let yaw = 0;                        // rotación horizontal (Y)
+		let pitch = 0;                      // rotación vertical (X)
+		const mouseSensitivity = 0.002;     // sensibilidad del ratón
+		let isPointerLocked = false;		// estado del puntero
+
+		// === Variables de Munición y Recarga ===
+		let currentAmmo = 20;				// Balas restantes en el cargador
+		const maxAmmo = 20; 				// Capacidad del cargador
+		const reloadTime = 2.0;				// Tiempo de recarga en segundos
+		let isReloading = false;			// Estado de recarga
+		let reloadTimeoutId = null;			// ID del temporizador de recarga
+
+		let ammoDisplay;					// Referencia al elemento HTML (no. balas)
+		let crosshairElement;				// Referencia al elemento HTML (mira)
+		let roundDisplay; 					// Referencia al elemento HTML (no. rondas)
+
+		// === Variables de Escenario y Rondas ===
+		const ENEMIES_TO_ADVANCE = 5;		// Enemigos iniciales para pasar la primera ronda
+		let enemiesEliminatedInRound = 0; 	// Contador de enemigos en la ronda actual
+		let currentRound = 1; 				// Ronda actual
+		let enemiesRequired = ENEMIES_TO_ADVANCE; // Total de enemigos necesarios en la ronda
+		let activeScenarioGroup;			// Grupo (THREE.Group) del escenario actual
+		let collidableObjects = [];			// Almacenará los meshes con los que el personaje puede colisionar
+
+		const downRay = new THREE.Raycaster();
+		const colliders = [];
+		let terrain;
+
+		// variables para colisiones
+		const playerHeight = 160; 			// Altura del personaje para el raycast
+		const playerRadius = 40;			// Radio aproximado del personaje (para una colisión cilíndrica)
+		const collisionDistance = 50; // Qué tan lejos buscamos colisiones
+		const raycaster = new THREE.Raycaster();
+		const collisionResults = [];
+
+		// === Variables de Recoil ===
+		let recoilVertical = 0; 			// Almacena el retroceso vertical actual (offset en pitch)
+		const MAX_RECOIL = 0.05; 			// Máximo movimiento vertical del recoil (ajustable)
+		const RECOIL_SPEED = 0.005; 		// Velocidad de recuperación/aplicación del recoil
+
+		const scenarioConfigs = [
+			null, // Ronda 0 (no usada, empezamos en 1)
+			'COLISEUM',
+			'DUNGEON',
+			'CITY_RUINS',
+			'DUNGEON'
+		];
+
+		// vars para movimiento fbx
+		let keys = {};
+		const moveSpeed = isFirstPerson ? 700.0 : 550.0;
+		const rotateSpeed = 2; // radianes/segundo
+
+		const clock = new THREE.Clock();
+
+		const params = {
+			asset: 'ch1'
+		};
+
+		const assets = [
+			'ch1'
+		];
+
+		const animationFiles = {
+			walk: 'Walk.fbx',
+			walk_left: 'Walk Left.fbx',
+			walk_right: 'Walk Right.fbx',
+			walk_back: 'Walk Back.fbx',
+			run: 'Hit To Side Body.fbx',
+			jump: 'Jump.fbx',
+			dances: ['Dance1.fbx', 'Dance2.fbx', 'Dance3.fbx', 'Dance4.fbx', 'Dance5.fbx']
+		};
+
+		let animations = {};
+		let currentAction;
+
+		// === Variables de Proyectiles (Balas) ===
+		const bulletSpeed = 2000;
+		const bulletRadius = 5;
+		const bulletMaterial = new THREE.MeshBasicMaterial({ color: 0xff0000 });
+		const bullets = []; // Array para almacenar proyectiles
+
+		// === Variables de Enemigos (Cubos) ===
+		let enemyCount = 3; // Número de enemigos a mantener en escena
+		const enemySize = 80;
+		const enemyMaterial = new THREE.MeshStandardMaterial({ color: 0x00ff00 });
+		const enemies = []; 				// Array para almacenar enemigos
+		const spawnDistance = 500; 			// Distancia máxima de aparición/seguimiento
+		const respawnTime = 3; 				// Segundos para reaparecer un enemigo
+		let lastEnemySpawnTime = 0;
+
+		const fbxLoader = new FBXLoader();
+
+		// Carga del modelo principal
+		async function loadCharacter() {
+			return new Promise((resolve, reject) => {
+				const loader = new FBXLoader(manager);
+				loader.load('models/fbx/ch1.fbx', function (group) {
+					object = group;
+					scene.add(object);
+
+					mixer = new THREE.AnimationMixer(object);
+					resolve();
+				}, undefined, reject);
+			});
+		}
+		// Carga animaciones
+		async function loadAnimations() {
+			const loader = new FBXLoader(manager);
+
+			for (const [key, value] of Object.entries(animationFiles)) {
+				if (Array.isArray(value)) {
+					animations[key] = [];
+					for (let path of value) {
+						const anim = await loader.loadAsync('models/fbx/' + path);
+						animations[key].push(anim.animations[0]);
+					}
+				} else {
+					const anim = await loader.loadAsync('models/fbx/' + value);
+					animations[key] = anim.animations[0];
+				}
+			}
+
+			// Reproducir animación idle inicial (si existe)
+			if (animations.idle) playAnimation(animations.idle, true);
+		}
+
+		function spawnEnemy() {
+			// 1. CONTROL DE ENEMIGOS ACTIVOS (Escalado por Ronda)
+			// Determina el número máximo de enemigos que deben estar en escena.
+			const maxEnemiesActive = 3 + Math.floor(currentRound / 2);
+
+			if (enemies.length >= maxEnemiesActive) return;
+
+			// ELIMINAR O COMENTAR la línea antigua, que usa la variable fija `enemyCount`:
+			// if (enemies.length >= enemyCount) return; 
+
+			// 2. Lógica de Posicionamiento y Creación
+			// Posición aleatoria cerca del personaje, pero no muy cerca
+			const angle = Math.random() * Math.PI * 2;
+			const distance = spawnDistance * (0.8 + Math.random() * 0.2); // entre 80% y 100% de spawnDistance
+
+			const posX = object.position.x + Math.cos(angle) * distance;
+			const posZ = object.position.z + Math.sin(angle) * distance;
+
+			const geometry = new THREE.BoxGeometry(enemySize, enemySize, enemySize);
+			const enemy = new THREE.Mesh(geometry, enemyMaterial);
+
+			// Asegurarse de que el cubo esté sobre el suelo (Y=tamaño/2)
+			enemy.position.set(posX, enemySize / 2, posZ);
+
+			enemy.castShadow = true;
+			enemy.receiveShadow = true;
+
+			// Propiedad para seguir el personaje
+			enemy.userData.isEnemy = true;
+			enemy.userData.health = 1;
+			enemy.userData.speed = 100; // Velocidad de seguimiento
+
+			scene.add(enemy);
+			enemies.push(enemy);
+
+			lastEnemySpawnTime = clock.elapsedTime;
+		}
+
+		function createBullet() {
+			// 1. CHEQUEOS DE ESTADO
+			if (!isFirstPerson || isReloading) return;
+
+			if (currentAmmo <= 0) {
+				startReload(); // Recarga automática si se acaban las balas
+				return;
+			}
+
+			// 2. LÓGICA DE DISPARO (Resto de tu función, sin cambios)
+			const geometry = new THREE.SphereGeometry(bulletRadius, 8, 8);
+			const bullet = new THREE.Mesh(geometry, bulletMaterial);
+
+			const bulletSpawnOffset = new THREE.Vector3(0, 0, -10).unproject(camera);
+			bullet.position.copy(bulletSpawnOffset);
+
+			const direction = new THREE.Vector3();
+			camera.getWorldDirection(direction);
+
+			bullet.userData.velocity = direction.multiplyScalar(bulletSpeed);
+			bullet.userData.isBullet = true;
+
+			scene.add(bullet);
+			bullets.push(bullet);
+
+			// 3. DESCONTAR MUNICIÓN Y ACTUALIZAR UI
+			currentAmmo--;
+			updateHUD();
+			// Aumentamos el recoil, limitándolo al máximo definido
+			recoilVertical = Math.min(recoilVertical + MAX_RECOIL, MAX_RECOIL);
+			// Esto fuerza a que la cámara mire ligeramente hacia arriba, y luego la lógica de animate la baja.
+		}
+
+		function updateHUD() {
+			// --- AMMO DISPLAY (Munición) ---
+			if (isReloading) {
+				ammoDisplay.textContent = `Recargando (${reloadTime.toFixed(1)}s)...`; // Muestra el tiempo de recarga
+			} else {
+				ammoDisplay.textContent = `Balas: ${currentAmmo} / ${maxAmmo}`;
+			}
+
+			// --- ROUND DISPLAY (Ronda y Progreso) ---
+			const progress = enemiesEliminatedInRound;
+			const required = enemiesRequired;
+
+			roundDisplay.textContent = `Ronda ${currentRound}: ${progress} / ${required} Enemigos`;
+		}
+
+		function startReload() {
+			if (isReloading || currentAmmo === maxAmmo || !isFirstPerson) return;
+
+			isReloading = true;
+			updateHUD();
+
+			// Simular tiempo de recarga
+			reloadTimeoutId = setTimeout(() => {
+				currentAmmo = maxAmmo;
+				isReloading = false;
+				updateHUD();
+			}, reloadTime * 1000); // Convertir segundos a milisegundos
+		}
+
+		// Función para eliminar el escenario anterior y liberar memoria
+		function clearCurrentScenario() {
+			if (activeScenarioGroup) {
+				activeScenarioGroup.traverse(child => {
+					if (child.isMesh) {
+						child.geometry.dispose();
+						// Si el material es compartido, no lo dispares aquí para reusarlo
+						// Si es único, usa child.material.dispose();
+					}
+				});
+				scene.remove(activeScenarioGroup);
+				activeScenarioGroup = null;
+			}
+			// Limpiar también los objetos colisionables
+			collidableObjects = []; // <-- Asegurarse de vaciar esta lista
+		}
+
+		// ====================================================================
+		// === ESCENARIO 1: COLISEO CÚBICO ===
+		// ====================================================================
+		function createColiseumScenario() {
+			const group = new THREE.Group();
+			// Materiales
+			const wallMaterial = new THREE.MeshStandardMaterial({ color: 0x999999, roughness: 0.8 });
+			const floorMaterial = new THREE.MeshStandardMaterial({ color: 0x555555, roughness: 0.9 });
+			const centralMaterial = new THREE.MeshStandardMaterial({ color: 0xAA6655, roughness: 0.7 });
+
+			const blockSize = 100; // Unidad base
+
+			// Define los bloques del Coliseo:
+			const coliseumBlocks = [
+				// --- 1. SUELO PRINCIPAL (La arena) ---
+				// ¡IMPORTANTE! Se hace collidable: true y se le da grosor (height: 10)
+				// La posición Y se establece en -5 * blockSize para que el plano superior quede en Y=0.
+				{ x: 0, y: -5 * blockSize, z: 0, width: 25, height: 10, depth: 25, type: 'floor', collidable: true },
+
+				// --- 2. PAREDES PERIMETRALES (Estructura octogonal externa) ---
+				// Las paredes se colocan con la base en Y=0 (el nivel superior del suelo)
+
+				// Paredes Norte y Sur
+				{ x: 0, y: 0, z: -12.5 * blockSize, width: 25, height: 3, depth: 1, type: 'wall', collidable: true },
+				{ x: 0, y: 0, z: 12.5 * blockSize, width: 25, height: 3, depth: 1, type: 'wall', collidable: true },
+
+				// Paredes Este y Oeste
+				{ x: 12.5 * blockSize, y: 0, z: 0, width: 1, height: 3, depth: 25, type: 'wall', collidable: true },
+				{ x: -12.5 * blockSize, y: 0, z: 0, width: 1, height: 3, depth: 25, type: 'wall', collidable: true },
+
+				// --- 3. ESTRUCTURA CENTRAL (El cubo/pilar en medio) ---
+				{ x: 0, y: 0, z: 0, width: 4, height: 4, depth: 4, type: 'central', collidable: true },
+
+				// --- 4. OBSTÁCULOS EN LA ARENA ---
+				// Pequeños obstáculos para cobertura
+				{ x: 5 * blockSize, y: 0, z: -5 * blockSize, width: 2, height: 1, depth: 2, type: 'obstacle', collidable: true },
+				{ x: -5 * blockSize, y: 0, z: 5 * blockSize, width: 2, height: 1, depth: 2, type: 'obstacle', collidable: true },
+			];
+
+			// Reiniciar la lista de objetos colisionables antes de llenarla para este escenario
+			collidableObjects = [];
+
+			// Iterar sobre los datos y crear los meshes
+			coliseumBlocks.forEach(block => {
+				const geometry = new THREE.BoxGeometry(block.width * blockSize, block.height * blockSize, block.depth * blockSize);
+				let material;
+				switch (block.type) {
+					case 'floor':
+						material = floorMaterial;
+						break;
+					case 'central':
+						material = centralMaterial;
+						break;
+					default: // 'wall', 'obstacle'
+						material = wallMaterial;
+				}
+
+				const mesh = new THREE.Mesh(geometry, material);
+
+				// Calcular la posición central. block.y es la base (Y mínima)
+				mesh.position.set(
+					block.x,
+					block.y + (block.height * blockSize / 2),
+					block.z
+				);
+
+				// Aplicar rotación (si la hubiera, aunque la he quitado de este ejemplo simple)
+				if (block.rotation) {
+					mesh.rotation.y = block.rotation;
+				}
+
+				mesh.castShadow = true;
+				mesh.receiveShadow = true;
+				group.add(mesh);
+
+				// Añadir solo los objetos colisionables a la lista global
+				if (block.collidable) {
+					collidableObjects.push(mesh);
+				}
+			});
+
+			return group;
+		}
+
+		// ====================================================================
+		// === ESCENARIO 2: MINI MAZMORRA ===
+		// ====================================================================
+		function createDungeonScenario() {
+			const group = new THREE.Group();
+			// Materiales
+			const wallMaterial = new THREE.MeshStandardMaterial({ color: 0x665544, roughness: 0.7 }); // Muros de piedra
+			const floorMaterial = new THREE.MeshStandardMaterial({ color: 0x443322, roughness: 0.8 }); // Suelos oscuros
+			const pillarMaterial = new THREE.MeshStandardMaterial({ color: 0x777777, roughness: 0.6 }); // Pilares
+
+			const blockSize = 100; // Unidad base para el tamaño de los bloques
+			const halfBlock = blockSize / 2;
+
+			// Aquí definiremos los bloques que forman la mazmorra.
+			const dungeonBlocks = [
+				// --- NIVEL INFERIOR (Suelo principal) ---
+				// ¡CLAVE! Hacemos el suelo colisionable y le damos grosor, con la parte superior en Y=0.
+				// La base es -5 * blockSize, la altura es 10.
+				{ x: 0, y: -5 * blockSize, z: 0, width: 25, height: 10, depth: 25, type: 'floor', collidable: true },
+
+				// Paredes del área principal inferior (Aseguradas en Y=0, con altura 3)
+				{ x: 0, y: 0, z: -12.5 * blockSize, width: 25, height: 3, depth: 1, type: 'wall', collidable: true }, // Pared norte
+				{ x: 0, y: 0, z: 12.5 * blockSize, width: 25, height: 3, depth: 1, type: 'wall', collidable: true }, // Pared sur
+				{ x: -12.5 * blockSize, y: 0, z: 0, width: 1, height: 3, depth: 25, type: 'wall', collidable: true }, // Pared oeste
+				{ x: 12.5 * blockSize, y: 0, z: 0, width: 1, height: 3, depth: 25, type: 'wall', collidable: true }, // Pared este
+
+				// --- SALA INICIAL (izquierda abajo) ---
+				// Suelo de la sala (Opcional: puedes dejarlo como parte del suelo grande si quieres)
+				// Ya no es necesario un suelo separado si el principal es collidable.
+
+				// Paredes de la sala (Aseguradas en Y=0)
+				{ x: -8 * blockSize, y: 0, z: -11 * blockSize, width: 6, height: 3, depth: 1, type: 'wall', collidable: true },
+				{ x: -8 * blockSize, y: 0, z: -5 * blockSize, width: 6, height: 3, depth: 1, type: 'wall', collidable: true },
+				{ x: -11 * blockSize, y: 0, z: -8 * blockSize, width: 1, height: 3, depth: 6, type: 'wall', collidable: true },
+				{ x: -5 * blockSize, y: 0, z: -8 * blockSize, width: 1, height: 3, depth: 6, type: 'wall', collidable: true },
+
+				// --- PUENTE/Pasillo al centro (izquierda) ---
+				// Si este puente está sobre un 'hueco', necesita ser collidable: true. Si está en Y=0, ignóralo.
+				// Lo mantendremos en Y=0.
+
+				// --- COLUMNAS CENTRALES EN LA SALA PRINCIPAL ---
+				// Base en Y=0, altura 3
+				{ x: -4 * blockSize, y: 0, z: -4 * blockSize, width: 1, height: 3, depth: 1, type: 'pillar', collidable: true },
+				{ x: 4 * blockSize, y: 0, z: -4 * blockSize, width: 1, height: 3, depth: 1, type: 'pillar', collidable: true },
+				{ x: -4 * blockSize, y: 0, z: 4 * blockSize, width: 1, height: 3, depth: 1, type: 'pillar', collidable: true },
+				{ x: 4 * blockSize, y: 0, z: 4 * blockSize, width: 1, height: 3, depth: 1, type: 'pillar', collidable: true },
+
+				// --- ESCALERA DE CARACOL (Pasos individuales DEBEN ser collidable) ---
+				// Nota: Asegúrate que el player pueda subir con su lógica de salto/gravedad.
+				{ x: 11 * blockSize, y: 0 * blockSize, z: 10 * blockSize, width: 2, height: 0.5, depth: 2, type: 'stairs', collidable: true },
+				{ x: 10 * blockSize, y: 0.5 * blockSize, z: 11 * blockSize, width: 2, height: 0.5, depth: 2, type: 'stairs', collidable: true },
+				{ x: 9 * blockSize, y: 1.0 * blockSize, z: 10 * blockSize, width: 2, height: 0.5, depth: 2, type: 'stairs', collidable: true },
+				{ x: 10 * blockSize, y: 1.5 * blockSize, z: 9 * blockSize, width: 2, height: 0.5, depth: 2, type: 'stairs', collidable: true },
+				// ... (añadir más para la espiral, ajustando 'y' en 0.5 * blockSize cada paso)
+
+				// --- NIVEL SUPERIOR (Plataforma elevada) ---
+				// La plataforma en sí (base en Y=4 * blockSize, altura 1)
+				{ x: -8 * blockSize, y: 4 * blockSize, z: 4 * blockSize, width: 10, height: 1, depth: 8, type: 'floor', collidable: true }, // ¡Ahora es collidable!
+
+				// Paredes arriba (Base en Y=4 * blockSize + 0.5 * blockSize, con altura 1)
+				{ x: -8 * blockSize, y: 4.5 * blockSize, z: 0 * blockSize, width: 10, height: 1, depth: 1, type: 'wall', collidable: true },
+				{ x: -12 * blockSize, y: 4.5 * blockSize, z: 4 * blockSize, width: 1, height: 1, depth: 8, type: 'wall', collidable: true },
+
+
+				// --- Elementos decorativos / Pequeños obstáculos ---
+				{ x: -2 * blockSize, y: 0, z: 0, width: 1, height: 1, depth: 1, type: 'obstacle', collidable: true },
+			];
+
+			// Reiniciar la lista de objetos colisionables antes de llenarla para este escenario
+			collidableObjects = [];
+
+			// Iterar sobre los datos y crear los meshes
+			dungeonBlocks.forEach(block => {
+				const geometry = new THREE.BoxGeometry(block.width * blockSize, block.height * blockSize, block.depth * blockSize);
+				let material;
+				switch (block.type) {
+					case 'floor':
+					case 'stairs':
+						material = floorMaterial;
+						break;
+					case 'wall':
+					case 'obstacle':
+						material = wallMaterial;
+						break;
+					case 'pillar':
+						material = pillarMaterial;
+						break;
+					default:
+						material = wallMaterial;
+				}
+
+				const mesh = new THREE.Mesh(geometry, material);
+
+				// Calcular la posición central del bloque. block.y es la base (Y mínima)
+				mesh.position.set(
+					block.x,
+					block.y + (block.height * blockSize / 2),
+					block.z
+				);
+
+				mesh.castShadow = true;
+				mesh.receiveShadow = true;
+				group.add(mesh);
+
+				// Añadir solo los objetos colisionables a la lista global
+				if (block.collidable) {
+					collidableObjects.push(mesh);
+				}
+			});
+
+			return group;
+		}
+
+		// ====================================================================
+		// === ESCENARIO 3: RUINAS CÚBICAS DE CIUDAD ===
+		// ====================================================================
+		function createRuinsScenario() {
+			terrain = createTerrain();
+			const group = new THREE.Group();
+			// Materiales
+			const stoneMaterial = new THREE.MeshStandardMaterial({ color: 0x888877, roughness: 0.7 });
+			const dirtMaterial = new THREE.MeshStandardMaterial({ color: 0x554433, roughness: 0.9 });
+			const waterMaterial = new THREE.MeshStandardMaterial({ color: 0x44AAFF, opacity: 0.7, transparent: true });
+
+			const blockSize = 100; // Unidad base
+
+			// Define los bloques del Escenario de Ruinas:
+			const ruinsBlocks = [
+				// --- 1. NIVEL INFERIOR (Base de la isla flotante) ---
+				// Plataforma inferior grande (Suelo del primer nivel). 
+				// ¡IMPORTANTE! Lo hacemos collidable y le damos grosor. La cima está en Y=0.
+				{ x: 0, y: -5 * blockSize, z: 0, width: 25, height: 10, depth: 25, type: 'dirt', collidable: true },
+
+				// Estanque de agua (Está ligeramente sobre el suelo, NO ES COLISIONABLE para permitir que el personaje lo "atraviese" visualmente).
+				// NOTA: Si quisieras que el personaje colisione con el BORDE, deberías modelar el borde como un bloque separado y collidable.
+				{ x: -5 * blockSize, y: 0.5 * blockSize, z: 5 * blockSize, width: 8, height: 1, depth: 8, type: 'water', collidable: false },
+
+				// --- 2. NIVEL MEDIO (La plataforma con el puente) ---
+				// Plataforma central elevada (Base en Y=4 * blockSize, collidable)
+				{ x: 5 * blockSize, y: 4 * blockSize, z: 0, width: 15, height: 1, depth: 15, type: 'stone', collidable: true },
+
+				// Puente (Base en Y=3.5 * blockSize, collidable)
+				{ x: 0 * blockSize, y: 3.5 * blockSize, z: 0, width: 2, height: 1, depth: 4, type: 'bridge', collidable: true },
+
+				// Muros bajos en el nivel medio (para cobertura)
+				// Base en Y=4 * blockSize
+				{ x: 5 * blockSize, y: 4 * blockSize, z: -5 * blockSize, width: 10, height: 1, depth: 1, type: 'wall', collidable: true },
+
+				// --- 3. NIVEL SUPERIOR (La cima) ---
+				// Plataforma superior pequeña (Base en Y=8 * blockSize, collidable)
+				{ x: -5 * blockSize, y: 8 * blockSize, z: -5 * blockSize, width: 10, height: 1, depth: 10, type: 'stone', collidable: true },
+
+				// --- 4. ESCALERAS PRINCIPALES (Ascenso al nivel superior) ---
+				// Todos los escalones DEBEN ser colisionables. La base está en la posición Y indicada.
+				{ x: 2 * blockSize, y: 4.5 * blockSize, z: -2 * blockSize, width: 2, height: 0.5, depth: 2, type: 'stairs', collidable: true },
+				{ x: 0 * blockSize, y: 5.0 * blockSize, z: -4 * blockSize, width: 2, height: 0.5, depth: 2, type: 'stairs', collidable: true },
+				{ x: -2 * blockSize, y: 5.5 * blockSize, z: -6 * blockSize, width: 2, height: 0.5, depth: 2, type: 'stairs', collidable: true },
+				{ x: -4 * blockSize, y: 6.0 * blockSize, z: -8 * blockSize, width: 2, height: 0.5, depth: 2, type: 'stairs', collidable: true },
+				{ x: -6 * blockSize, y: 6.5 * blockSize, z: -10 * blockSize, width: 2, height: 0.5, depth: 2, type: 'stairs', collidable: true },
+				{ x: -8 * blockSize, y: 7.0 * blockSize, z: -12 * blockSize, width: 2, height: 0.5, depth: 2, type: 'stairs', collidable: true },
+
+				// --- 5. OBSTÁCULOS/COBERTURA ---
+				// Base en Y=4 * blockSize (Nivel medio)
+				{ x: 10 * blockSize, y: 4 * blockSize, z: 10 * blockSize, width: 2, height: 2, depth: 2, type: 'obstacle', collidable: true },
+				// Base en Y=8 * blockSize (Nivel superior)
+				{ x: -8 * blockSize, y: 8 * blockSize, z: -8 * blockSize, width: 1, height: 1, depth: 1, type: 'obstacle', collidable: true },
+			];
+
+			// Reiniciar la lista de objetos colisionables antes de llenarla para este escenario
+			collidableObjects = [];
+
+			// Bucle de construcción (similar a los escenarios anteriores)
+			ruinsBlocks.forEach(block => {
+				const geometry = new THREE.BoxGeometry(block.width * blockSize, block.height * blockSize, block.depth * blockSize);
+				let material;
+				switch (block.type) {
+					case 'dirt':
+						material = dirtMaterial;
+						break;
+					case 'water':
+						material = waterMaterial;
+						break;
+					default: // 'floor', 'stone', 'stairs', 'bridge', 'wall', 'obstacle'
+						material = stoneMaterial;
+				}
+
+				const mesh = new THREE.Mesh(geometry, material);
+
+				// Calcular la posición central. block.y es la base (Y mínima)
+				mesh.position.set(
+					block.x,
+					block.y + (block.height * blockSize / 2),
+					block.z
+				);
+
+				mesh.castShadow = true;
+				mesh.receiveShadow = true;
+				group.add(mesh);
+
+				// Añadir solo los objetos colisionables
+				if (block.collidable) {
+					collidableObjects.push(mesh);
+				}
+			});
+
+			return group;
+		}
+
+		// ====================================================================
+		// === ESCENARIO 4: CAMPAMENTO MILITAR ABANDONADO ===
+		// ====================================================================
+		// --- Materiales reutilizables ---
+		function getRustedMetalMaterial() {
+			return new THREE.MeshStandardMaterial({ color: 0x5a2d2d, roughness: 0.9, metalness: 0.6 });
+		}
+		function getConcreteMaterial() { return new THREE.MeshStandardMaterial({ color: 0x666666, roughness: 0.8 }); }
+		function getWoodMaterial() { return new THREE.MeshStandardMaterial({ color: 0x8B4513, roughness: 1.0 }); }
+
+		// Función para obtener la altura del terreno en (x,z) usando raycast hacia abajo.
+		function getTerrainHeightAt(x, z) {
+			// Raycast desde arriba
+			const origin = new THREE.Vector3(x, 100, z);
+			const dir = new THREE.Vector3(0, -1, 0);
+			downRay.set(origin, dir);
+
+			// NOTA: Es crucial que 'terrain' se haya creado con createTerrain() antes de llamar esto.
+			if (!terrain) return 0;
+
+			const intersects = downRay.intersectObject(terrain, true);
+			if (intersects.length > 0) {
+				return intersects[0].point.y;
+			}
+			// fallback
+			return 0;
+		}
+
+		// Añadir Box3 del objeto al array de colisiones (usado por la lógica de movimiento FSP).
+		function registerColliderForObject(obj) {
+			// Es CRUCIAL que el Box3 se calcule DESPUÉS de establecer posición y rotación.
+			const box = new THREE.Box3().setFromObject(obj);
+			colliders.push(box);
+		}
+
+		// --- Objetos del Escenario Campamento ---
+
+		// La firma de la función DEBE incluir todos los parámetros para que se usen los valores escalados
+		function createTrench(x, z, length = 10, width = 2, depth = 1.5, rotationY = 0) {
+			// La geometría usa los parámetros escalados (length, depth, width)
+			const trenchGeometry = new THREE.BoxGeometry(length, depth, width);
+			const trenchMaterial = new THREE.MeshStandardMaterial({ color: 0x2a1908 });
+			const trench = new THREE.Mesh(trenchGeometry, trenchMaterial);
+
+			const groundY = getTerrainHeightAt(x, z);
+
+			// La posición Y se ajusta usando la profundidad ESCALADA
+			trench.position.set(x, groundY - depth / 2, z);
+			trench.rotation.y = rotationY;
+
+			trench.castShadow = true;
+			trench.receiveShadow = true;
+			scene.add(trench);
+
+			registerColliderForObject(trench);
+		}
+
+		// Crea una barrera de sacos de arena.
+		function createSandbagBarrier(x, z, length = 6) {
+			const group = new THREE.Group();
+			const bagGeo = new THREE.BoxGeometry(1, 0.6, 0.8);
+			const bagMat = new THREE.MeshStandardMaterial({ color: 0x8B7355 });
+
+			for (let i = 0; i < length; i++) {
+				const bag1 = new THREE.Mesh(bagGeo, bagMat);
+				bag1.position.set(i - length / 2 + 0.5, 0.3, 0);
+				group.add(bag1);
+
+				const bag2 = new THREE.Mesh(bagGeo, bagMat);
+				bag2.position.set(i - length / 2 + 0.5, 0.9, 0.4);
+				bag2.rotation.y = 0.3;
+				group.add(bag2);
+			}
+
+			const groundY = getTerrainHeightAt(x, z);
+			group.position.set(x, groundY, z); // Posiciona el grupo en el suelo
+			scene.add(group);
+
+			registerColliderForObject(group);
+		}
+
+		// Crea un edificio arruinado.
+		function createRuinedBuilding(x, z) {
+			const building = new THREE.Group();
+
+			const baseGeo = new THREE.BoxGeometry(8, 6, 8);
+			const baseMat = getConcreteMaterial();
+			const base = new THREE.Mesh(baseGeo, baseMat);
+			base.position.y = 3;
+			base.castShadow = true;
+			building.add(base);
+
+			const wallGeo = new THREE.BoxGeometry(0.5, 4, 6);
+			const wallMat = getConcreteMaterial();
+			const wall1 = new THREE.Mesh(wallGeo, wallMat);
+			wall1.position.set(4, 2, 0);
+			building.add(wall1);
+			const wall2 = wall1.clone();
+			wall2.position.set(-4, 2, 0);
+			building.add(wall2);
+
+			const roofGeo = new THREE.BoxGeometry(10, 0.5, 8);
+			const roof = new THREE.Mesh(roofGeo, getRustedMetalMaterial());
+			roof.position.set(0, 6, 0);
+			roof.rotation.z = 0.3;
+			roof.castShadow = true;
+			building.add(roof);
+
+			const debrisGeo = new THREE.BoxGeometry(2, 0.5, 2);
+			const debrisMat = getConcreteMaterial();
+			for (let i = 0; i < 5; i++) {
+				const debris = new THREE.Mesh(debrisGeo, debrisMat);
+				debris.position.set((Math.random() - 0.5) * 6, 0.25, (Math.random() - 0.5) * 6);
+				debris.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI);
+				building.add(debris);
+			}
+			// ... (Fin del cuerpo interno) ...
+
+
+			const groundY = getTerrainHeightAt(x, z);
+			building.position.set(x, groundY, z); // Posiciona el grupo en el suelo
+			scene.add(building);
+
+			registerColliderForObject(building);
+		}
+
+		// Crea un coche quemado (con un poco de fuego).
+		function createBurnedCar(x, z) {
+			const car = new THREE.Group();
+
+			const bodyGeo = new THREE.BoxGeometry(4, 1, 2);
+			const bodyMat = new THREE.MeshStandardMaterial({ color: 0x111111 });
+			const body = new THREE.Mesh(bodyGeo, bodyMat);
+			body.position.y = 0.5;
+			car.add(body);
+
+			const wheelGeo = new THREE.CylinderGeometry(0.5, 0.5, 0.3, 16);
+			const wheelMat = new THREE.MeshStandardMaterial({ color: 0x000000 });
+			const positions = [[-1.5, 0, -1.2], [1.5, 0, -1.2], [-1.5, 0, 1.2], [1.5, 0, 1.2]];
+			positions.forEach(pos => {
+				const wheel = new THREE.Mesh(wheelGeo, wheelMat);
+				wheel.position.set(...pos);
+				wheel.rotation.z = Math.PI / 2;
+				car.add(wheel);
+			});
+
+			const fireGeo = new THREE.SphereGeometry(0.5, 8, 6);
+			const fireMat = new THREE.MeshBasicMaterial({ color: 0xff5500, transparent: true, opacity: 0.7 });
+			const fire = new THREE.Mesh(fireGeo, fireMat);
+			fire.position.set(-1, 1.2, 0);
+			car.add(fire);
+			// ... (Fin del cuerpo interno) ...
+
+
+			const groundY = getTerrainHeightAt(x, z);
+			car.position.set(x, groundY, z);
+			car.rotation.y = Math.PI / 2;
+			scene.add(car);
+
+			registerColliderForObject(car);
+		}
+
+		// Crea un tanque (objeto complejo).
+		function createTank(x, z) {
+			const tank = new THREE.Group();
+
+			const chassisGeo = new THREE.BoxGeometry(5, 1, 3);
+			const chassis = new THREE.Mesh(chassisGeo, getRustedMetalMaterial());
+			chassis.position.y = 0.5;
+			tank.add(chassis);
+
+			const turretGeo = new THREE.CylinderGeometry(0.8, 0.8, 1.5, 16);
+			const turret = new THREE.Mesh(turretGeo, getRustedMetalMaterial());
+			turret.position.y = 1.5;
+			tank.add(turret);
+
+			const cannonGeo = new THREE.CylinderGeometry(0.1, 0.1, 3, 8);
+			const cannon = new THREE.Mesh(cannonGeo, getRustedMetalMaterial());
+			cannon.rotation.x = Math.PI / 2;
+			cannon.position.set(0, 2, 1.5);
+			tank.add(cannon);
+
+			const trackGeo = new THREE.BoxGeometry(5.5, 0.3, 0.8);
+			const trackLeft = new THREE.Mesh(trackGeo, new THREE.MeshStandardMaterial({ color: 0x111111 }));
+			trackLeft.position.set(0, 0.1, -1.2);
+			tank.add(trackLeft);
+			const trackRight = trackLeft.clone();
+			trackRight.position.set(0, 0.1, 1.2);
+			tank.add(trackRight);
+			// ... (Fin del cuerpo interno) ...
+
+			const groundY = getTerrainHeightAt(x, z);
+			tank.position.set(x, groundY, z);
+			tank.rotation.y = Math.PI / 4;
+			scene.add(tank);
+
+			registerColliderForObject(tank);
+		}
+
+		function createCampamentoScenario() {
+			const scaleFactor = 10; // Ajusta este valor (2.0 lo duplica, 3.0 lo triplica)
+
+			// === 1. ZONA DE DEFENSA CENTRAL ===
+
+			// Barrera de Sacos de Arena
+			createSandbagBarrier(0, 5 * scaleFactor, 10 * scaleFactor);
+			createSandbagBarrier(4 * scaleFactor, 3 * scaleFactor, 4 * scaleFactor);
+			createSandbagBarrier(-4 * scaleFactor, 3 * scaleFactor, 4 * scaleFactor);
+
+			// Tanque destruido 
+			createTank(0, -10 * scaleFactor);
+
+			// === 2. ZONA DE VEHÍCULOS DESTRUIDOS ===
+
+			createBurnedCar(15 * scaleFactor, -15 * scaleFactor);
+			createBurnedCar(20 * scaleFactor, -5 * scaleFactor);
+			createBurnedCar(10 * scaleFactor, 0);
+
+			// Trinchera corta (NOTA: La profundidad (1.5) y ancho (2) se escalan dentro de la función createTrench)
+			createTrench(18 * scaleFactor, -10 * scaleFactor, 5 * scaleFactor);
+
+			// === 3. ÁREA DE COMANDO / ESCOMBROS ===
+
+			createRuinedBuilding(-20 * scaleFactor, 0);
+			createRuinedBuilding(-30 * scaleFactor, 15 * scaleFactor);
+
+			// Puesto de sacos
+			createSandbagBarrier(-15 * scaleFactor, 0, 5 * scaleFactor);
+
+			// === 4. PERÍMETRO DE TRINCHERAS ===
+
+			// Trinchera principal Norte (Horizontal)
+			createTrench(-10 * scaleFactor, 25 * scaleFactor, 40 * scaleFactor, 2.5 * scaleFactor, 1.8 * scaleFactor);
+
+			// Trinchera principal Oeste (Vertical: Rotación PI/2)
+			createTrench(-35 * scaleFactor, 0, 40 * scaleFactor, 2.5 * scaleFactor, 1.8 * scaleFactor, Math.PI / 2);
+
+			// Trincheras de conexión/cobertura
+			createTrench(-35 * scaleFactor, -20 * scaleFactor, 20 * scaleFactor, 2.5 * scaleFactor, 1.8 * scaleFactor, Math.PI / 2);
+			createTrench(-35 * scaleFactor, 20 * scaleFactor, 20 * scaleFactor, 2.5 * scaleFactor, 1.8 * scaleFactor, Math.PI / 2);
+
+			// Tanque extra 
+			createTank(35 * scaleFactor, 30 * scaleFactor);
+
+			return new THREE.Group();
+		}
+
+		// Función principal para cambiar de escenario
+		function loadScenario(scenarioName) {
+			clearCurrentScenario();
+
+			// === LIMPIAR ENEMIGOS ===
+			enemies.forEach(enemy => {
+				scene.remove(enemy);
+			});
+			enemies.length = 0;
+
+			let newGroup;
+
+			switch (scenarioName) {
+				case 'COLISEUM':
+					newGroup = createColiseumScenario();
+					break;
+				case 'DUNGEON':
+					newGroup = createDungeonScenario();
+					break;
+				case 'CITY_RUINS':
+					newGroup = createRuinsScenario();
+					break;
+				case 'CAMPAMENTO':
+					// Limpiar las colisiones Box3 y las de Raycasting (si usas ambos)
+					colliders.length = 0;
+					collidableObjects.length = 0; // Si es aplicable
+
+					createCampamentoScenario(); // Llama a la función que añade objetos a scene
+					newGroup = new THREE.Group(); // Devuelve un grupo vacío para mantener la estructura
+					break;
+				default:
+					console.error('Escenario no encontrado:', scenarioName);
+					return;
+			}
+			activeScenarioGroup = newGroup;
+			scene.add(activeScenarioGroup);
+
+			// === REPOSICIONAR PERSONAJE Y ENEMIGOS ===
+			object.position.set(0, 0, 0); // Posición inicial segura para el personaje
+			lastEnemySpawnTime = clock.elapsedTime;
+			spawnEnemy(); // Forzar aparición inicial
+			// ==========================================
+
+			console.log(`Cambiando a Escenario: ${scenarioName}`);
+		}
+
+		init();
+
+		async function init() {
+
+			const container = document.createElement('div');
+			document.body.appendChild(container);
+
+			camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 1, 2000);
+			camera.position.set(100, 200, 300);
+
+			scene = new THREE.Scene();
+			scene.background = new THREE.Color(0xa0a0a0);
+			scene.fog = new THREE.FogExp2(0x888899, 0.0001);
+
+			const hemiLight = new THREE.HemisphereLight(0xffffff, 0x444444, 5);
+			hemiLight.position.set(0, 200, 0);
+			scene.add(hemiLight);
+
+			const dirLight = new THREE.DirectionalLight(0xffffff, 5);
+			dirLight.position.set(0, 200, 100);
+			dirLight.castShadow = true;
+			dirLight.shadow.camera.top = 180;
+			dirLight.shadow.camera.bottom = - 100;
+			dirLight.shadow.camera.left = - 120;
+			dirLight.shadow.camera.right = 120;
+			scene.add(dirLight);
+
+			const rimLight = new THREE.DirectionalLight(0xffaa00, 2);
+			rimLight.position.set(-300, 150, -400);
+			scene.add(rimLight);
+
+			//scene.add(new THREE.CameraHelper(dirLight.shadow.camera));
+
+			// ground
+			// 2do con trincheras
+			crearSuelo();
+
+			// Una cuadrícula tenue para orientación
+			const grid = new THREE.GridHelper(5000, 100, 0x000000, 0x000000);
+			grid.material.opacity = 0.2;
+			grid.material.transparent = true;
+			scene.add(grid);
+
+
+			loader = new FBXLoader(manager);
+			//loadAsset(params.asset);
+			//loadAnimations();
+			await loadCharacter();  // Espera a que cargue el modelo principal
+			await loadAnimations(); // Luego las animaciones
+
+			// Cargar el escenario inicial
+			loadScenario(scenarioConfigs[1]);
+
+			renderer = new THREE.WebGLRenderer({ antialias: true });
+			renderer.setPixelRatio(window.devicePixelRatio);
+			renderer.setSize(window.innerWidth, window.innerHeight);
+			renderer.setAnimationLoop(animate);
+			renderer.shadowMap.enabled = true;
+			container.appendChild(renderer.domElement);
+
+			//Control de camara
+			controls = new OrbitControls(camera, renderer.domElement); // <-- Usamos la variable global
+			controls.target.set(0, 100, 0);
+			controls.update();
+
+			// min zom y max zoom OrbitControls
+			controls.enableZoom = true;
+			controls.minDistance = 200;
+			controls.maxDistance = 1500;
+			controls.enablePan = false; // opcional, evita arrastrar la cámara
+
+			// Controles para la cámara en primera persona (Pointer Lock)
+			renderer.domElement.addEventListener('click', function () {
+				// Si estamos en primera persona, pide el bloqueo del puntero al hacer click
+				if (isFirstPerson && !isPointerLocked) {
+					this.requestPointerLock();
+				}
+			});
+
+			// Manejador del movimiento del mouse
+			document.addEventListener('mousemove', onMouseMove, false);
+
+			// Manejador de estado de bloqueo del puntero
+			document.addEventListener('pointerlockchange', onPointerLockChange, false);
+
+			// Funciones de manejo de eventos:
+			function onPointerLockChange() {
+				isPointerLocked = document.pointerLockElement === renderer.domElement;
+			}
+
+			function onMouseMove(event) {
+				if (!isFirstPerson || !isPointerLocked) return;
+
+				// Calcular la rotación basándose en el movimiento del mouse
+				const movementX = event.movementX || event.mozMovementX || event.webkitMovementX || 0;
+				const movementY = event.movementY || event.mozMovementY || event.webkitMovementY || 0;
+
+				yaw -= movementX * mouseSensitivity; // Mueve la cámara horizontalmente
+				pitch -= movementY * mouseSensitivity; // Mueve la cámara verticalmente
+			}
+			// ---------------------------------------------------------------------
+
+			//window.addEventListener('resize', onWindowResize);
+
+			window.addEventListener('resize', onWindowResize);
+			// Controles de teclado
+			window.addEventListener('keydown', (e) => {
+				const key = e.key.toLowerCase();
+				if (keys[key]) return; // evita repetición continua
+				keys[key] = true;
+
+				// Interrumpe baile si se toca cualquier tecla fuera de 't'
+				if (currentAction && key !== 't') {
+					const n = currentAction._clip.name.toLowerCase();
+					if (n.includes('dance') || n.includes('pose')) currentAction.stop();
+				}
+
+				// === Lógica de dirección de cámara ===
+				const cameraDirection = new THREE.Vector3();
+				camera.getWorldDirection(cameraDirection);
+				cameraDirection.y = 0;
+				cameraDirection.normalize();
+
+				const sideDirection = new THREE.Vector3().crossVectors(cameraDirection, new THREE.Vector3(0, 1, 0)).normalize();
+				let moveDir = null;
+
+				// === MOVIMIENTO / ANIMACIÓN ===
+				if (['w', 'a', 's', 'd'].includes(key)) {
+					if (keys['x']) {
+						// DASH si se presiona X + WASD (una sola vez)
+						if (canDash) {
+							if (key === 'w') moveDir = cameraDirection.clone();
+							if (key === 's') moveDir = cameraDirection.clone().negate();
+							if (key === 'a') moveDir = sideDirection.clone().negate();
+							if (key === 'd') moveDir = sideDirection.clone();
+							if (moveDir) {
+								const angle = Math.atan2(moveDir.x, moveDir.z);
+								object.rotation.y = angle;
+								doDash(moveDir);
+								return; // no continuar con walk/run
+							}
+						}
+					}
+
+					// Si no hay dash, usar caminata o corrida normal
+					if (keys['x']) {
+						playAnimation(animations.run, true);
+					} else {
+						if (key === 'w') playAnimation(animations.walk, true);
+						else if (key === 'a') playAnimation(animations.walk_left, true);
+						else if (key === 'd') playAnimation(animations.walk_right, true);
+						else if (key === 's') playAnimation(animations.walk_back, true);
+					}
+				}
+
+				// Si presionas solo X sin moverte, prepara correr (sin dash)
+				if (key === 'x' && (keys['w'] || keys['a'] || keys['s'] || keys['d'])) {
+					playAnimation(animations.run, true);
+				}
+
+				// Menú de baile
+				if (key === 't') toggleDanceMenu();
+
+				// ======== SALTO (barra espaciadora o tecla 'c') ========
+				if ((key === ' ' || key === 'c') && !isJumping) {
+					isJumping = true;
+					velocityY = jumpStrength;
+
+					// reproducir animación de salto si existe
+					if (animations.jump) {
+						playAnimation(animations.jump, false);
+					}
+				}
+				// ======== CAMBIO DE CÁMARA ========
+				if (key === 'v') {
+					isFirstPerson = !isFirstPerson;
+
+					if (isFirstPerson) {
+						controls.enabled = false;
+						crosshairElement.style.display = 'block'; // Mostrar mira
+					} else {
+						controls.enabled = true;
+						crosshairElement.style.display = 'none'; // Ocultar mira
+
+						// Si el jugador recarga y luego cambia a 3ra persona, cancela la recarga.
+						if (isReloading) {
+							clearTimeout(reloadTimeoutId);
+							isReloading = false;
+							updateHUD();
+						}
+					}
+				}
+				// ======== RECARGA MANUAL ========
+				if (key === 'r') {
+					startReload();
+				}
+
+			});
+
+			window.addEventListener('keyup', (e) => {
+				const key = e.key.toLowerCase();
+				keys[key] = false;
+
+				// Al soltar X, vuelve a caminar si sigue presionando WASD
+				if (key === 'x' && (keys['w'] || keys['a'] || keys['s'] || keys['d'])) {
+					playAnimation(animations.walk, true);
+				}
+
+				// Si no hay teclas de movimiento presionadas, detener animación
+				if (!keys['w'] && !keys['a'] && !keys['s'] && !keys['d']) {
+					if (currentAction) currentAction.stop();
+				}
+			});
+
+			// Evento de disparo (Clic del mouse)
+			window.addEventListener('mousedown', (e) => {
+				// 0 es el botón izquierdo del mouse
+				if (isFirstPerson && isPointerLocked && e.button === 0) {
+					createBullet();
+				}
+			});
+
+			// stats
+			stats = new Stats();
+			container.appendChild(stats.dom);
+
+			const gui = new GUI();
+			gui.add(params, 'asset', assets).onChange(function (value) {
+
+				loadAsset(value);
+
+			});
+
+			guiMorphsFolder = gui.addFolder('Morphs').hide();
+
+			// --------------------------------------------------------------
+			const rgbeLoader = new RGBELoader();
+			rgbeLoader.load('models/rgbe/warm_reception_dinner_4k.hdr', function (texture) {
+				texture.mapping = THREE.EquirectangularReflectionMapping;
+				scene.background = texture;
+				scene.environment = texture;
+			});
+
+			ammoDisplay = document.getElementById('ammo-display');
+			roundDisplay = document.getElementById('round-display');
+			crosshairElement = document.getElementById('crosshair');
+			updateHUD();
+			//updateAmmoDisplay(); // Llamada inicial
+
+			const listener = new AudioListener();
+			camera.add(listener);
+
+			const sound = new Audio(listener);
+			const audioLoader = new AudioLoader();
+			audioLoader.load('models/rgbe/musica_disco.mp3', function (buffer) {
+				console.log("Audio cargado exitosamente");
+				sound.setBuffer(buffer);
+				sound.setLoop(true);
+				sound.setVolume(0.5);
+				//sound.play();
+			});
+			// --------------------------------------------------------------
+			const overlay = document.getElementById('audio-overlay');
+			overlay.addEventListener('click', function () {
+
+				// Reanudar el AudioContext si está suspendido
+				if (listener.context.state === 'suspended') {
+					listener.context.resume();
+				}
+
+				// Reproducir el sonido
+				if (sound.buffer) {
+					sound.play();
+				}
+
+				// Ocultar el overlay
+				overlay.style.opacity = '0';
+				setTimeout(() => overlay.remove(), 1000);
+
+			}, { once: true });
+		}
+
+		function loadAsset(asset) {
+
+			loader.load('models/fbx/' + asset + '.fbx', function (group) {
+
+				if (object) {
+
+					object.traverse(function (child) {
+
+						if (child.material) {
+
+							const materials = Array.isArray(child.material) ? child.material : [child.material];
+							materials.forEach(material => {
+
+								if (material.map) material.map.dispose();
+								material.dispose();
+
+							});
+
+						}
+
+						if (child.geometry) child.geometry.dispose();
+
+					});
+
+					scene.remove(object);
+
+				}
+
+				//
+
+				object = group;
+
+				if (object.animations && object.animations.length) {
+					mixer = new THREE.AnimationMixer(object);
+					//const action = mixer.clipAction(object.animations[0]);
+					//action.play();
+				}
+				else {
+					mixer = null;
+				}
+
+				guiMorphsFolder.children.forEach((child) => child.destroy());
+				guiMorphsFolder.hide();
+
+				object.traverse(function (child) {
+					if (child.isMesh) {
+						child.castShadow = true;
+						child.receiveShadow = true;
+
+						if (child.morphTargetDictionary) {
+
+							guiMorphsFolder.show();
+							const meshFolder = guiMorphsFolder.addFolder(child.name || child.uuid);
+							Object.keys(child.morphTargetDictionary).forEach((key) => {
+								meshFolder.add(child.morphTargetInfluences, child.morphTargetDictionary[key], 0, 1, 0.01);
+							});
+
+						}
+					}
+
+				});
+				scene.add(object);
+			});
+
+		}
+
+		function onWindowResize() {
+
+			camera.aspect = window.innerWidth / window.innerHeight;
+			camera.updateProjectionMatrix();
+
+			renderer.setSize(window.innerWidth, window.innerHeight);
+
+		}
+
+		function animate() {
+			const delta = clock.getDelta();
+
+			// Actualizar animaciones
+			if (mixer && object) {
+				const root = object.children[0];
+				if (root && root.isObject3D) {
+					// Esto asegura que el modelo se mantenga en (0, 0, 0) respecto al contenedor 'object'
+					root.position.set(0, 0, 0);
+				}
+				mixer.update(delta);
+			}
+
+			if (!object) return;
+
+			// === LÓGICA DE ENEMIGOS: SPRAY Y SEGUIMIENTO ===
+			// 1. Respawn de enemigos
+			if (clock.elapsedTime - lastEnemySpawnTime > respawnTime) {
+				spawnEnemy();
+			}
+
+			// 2. Movimiento y seguimiento de enemigos
+			const characterPosition = object.position.clone();
+			characterPosition.y = 0;
+
+			enemies.forEach(enemy => {
+				const enemyPosition = enemy.position.clone();
+				enemyPosition.y = 0;
+
+				const direction = characterPosition.clone().sub(enemyPosition).normalize();
+
+				// Mover el enemigo hacia el personaje
+				enemy.position.x += direction.x * enemy.userData.speed * delta;
+				enemy.position.z += direction.z * enemy.userData.speed * delta;
+
+				// Pequeña rotación
+				enemy.rotation.y += delta * 0.5;
+			});
+
+			// === LÓGICA DE PROYECTILES Y COLISIÓN ===
+			for (let i = bullets.length - 1; i >= 0; i--) {
+				const bullet = bullets[i];
+
+				// Mover el proyectil
+				bullet.position.add(bullet.userData.velocity.clone().multiplyScalar(delta));
+
+				let hit = false;
+
+				// Detección de colisión simple (distancia)
+				for (let j = enemies.length - 1; j >= 0; j--) {
+					const enemy = enemies[j];
+
+					const distance = bullet.position.distanceTo(enemy.position);
+					const collisionThreshold = bulletRadius + enemySize / 2;
+
+					if (distance < collisionThreshold) {
+						// Impacto
+						scene.remove(bullet);
+						bullets.splice(i, 1);
+
+						scene.remove(enemy);
+						enemies.splice(j, 1);
+
+						enemiesEliminatedInRound++;
+
+						// LÓGICA DE CAMBIO DE RONDA
+						if (enemiesEliminatedInRound >= enemiesRequired) {
+							currentRound++;
+							enemiesRequired = ENEMIES_TO_ADVANCE + 3 * (currentRound - 1);
+							enemiesEliminatedInRound = 0;
+
+							const nextScenarioIndex = (currentRound - 1) % 4 + 1;
+							const nextScenarioName = scenarioConfigs[nextScenarioIndex];
+
+							loadScenario(nextScenarioName);
+
+							console.log(`¡Ronda ${currentRound} iniciada! Requisitos: ${enemiesRequired} enemigos.`);
+							updateHUD();
+						}
+
+						spawnEnemy();
+						hit = true;
+						break;
+					}
+				}
+
+				// Si no golpeó a nadie, verifica si está demasiado lejos
+				if (!hit && bullet.position.distanceTo(object.position) > 3000) {
+					scene.remove(bullet);
+					bullets.splice(i, 1);
+				}
+			}
+
+			// ===================== SALTO FÍSICO =====================
+			if (isJumping) {
+				object.position.y += velocityY * delta;
+				velocityY += gravity * delta;
+
+				// Aterrizaje
+				if (object.position.y <= 0) {
+					object.position.y = 0;
+					isJumping = false;
+					velocityY = 0;
+
+					if (currentAction && currentAction._clip.name.toLowerCase().includes('jump')) {
+						currentAction.stop();
+					}
+				}
+			}
+
+			// ===================== CONTROL DE RECOIL =====================
+			// Recuperación gradual del recoil (si el recoil es positivo, se reduce)
+			if (recoilVertical > 0) {
+				// Reducir el recoil en función del tiempo delta
+				recoilVertical -= RECOIL_SPEED;
+				if (recoilVertical < 0) {
+					recoilVertical = 0;
+				}
+			}
+
+			// ===================== MOVIMIENTO HORIZONTAL =====================
+			const deltaMove = moveSpeed * delta;
+
+			// Dirección de la cámara (en plano XZ)
+			const cameraDirection = new THREE.Vector3();
+			camera.getWorldDirection(cameraDirection);
+			cameraDirection.y = 0;
+			cameraDirection.normalize();
+
+			// Dirección lateral (90° respecto a cámara)
+			const sideDirection = new THREE.Vector3().crossVectors(cameraDirection, new THREE.Vector3(0, 1, 0)).normalize();
+
+			let moveVector = new THREE.Vector3(); // Acumular el movimiento deseado
+			let moved = false;
+
+			// Movimiento WASD: Solo acumulamos la dirección en el vector
+			if (keys['w'] || keys['arrowup']) {
+				moveVector.add(cameraDirection);
+				moved = true;
+			}
+			if (keys['s'] || keys['arrowdown']) {
+				moveVector.add(cameraDirection.clone().negate());
+				moved = true;
+			}
+			if (keys['a']) {
+				moveVector.add(sideDirection.clone().negate());
+				moved = true;
+			}
+			if (keys['d']) {
+				moveVector.add(sideDirection);
+				moved = true;
+			}
+
+			if (moved) {
+				moveVector.normalize().multiplyScalar(deltaMove); // Normalizar y aplicar velocidad
+
+				// ==============================================================
+				// === LÓGICA DE COLISIÓN (Raycasting) ===
+				// ==============================================================
+				const origin = object.position.clone();
+				origin.y += playerHeight / 2; // Raycast desde el centro del personaje
+
+				// Raycasts en X, Z y XZ
+				const directions = [
+					moveVector.clone(),
+					new THREE.Vector3(moveVector.x, 0, 0),
+					new THREE.Vector3(0, 0, moveVector.z)
+				];
+
+				for (const dir of directions) {
+					if (dir.lengthSq() > 0) {
+						raycaster.set(origin, dir.normalize());
+						collisionResults.length = 0;
+						raycaster.intersectObjects(collidableObjects, true, collisionResults);
+
+						for (const collision of collisionResults) {
+							if (collision.distance < collisionDistance) {
+								// Si chocó, cancelamos el movimiento en el eje correspondiente
+								if (Math.abs(dir.x) > 0.01) moveVector.x = 0;
+								if (Math.abs(dir.z) > 0.01) moveVector.z = 0;
+								break;
+							}
+						}
+					}
+				}
+				// ==============================================================
+
+				// Aplicar el movimiento (ajustado por colisión)
+				object.position.add(moveVector);
+
+				// Rotar el personaje hacia la dirección de la cámara (Solo en 3ra persona)
+				if (!isFirstPerson) {
+					const angle = Math.atan2(cameraDirection.x, cameraDirection.z);
+					object.rotation.y = angle;
+				}
+			}
+			// ❌ ¡FIN DEL MOVIMIENTO WASD! El código duplicado se eliminó de aquí ❌
+
+			// ===================== CÁMARA SIGUE AL PERSONAJE =====================
+			if (isFirstPerson) {
+				controls.enabled = false;
+
+				const headHeight = 180;
+				const cameraPosition = object.position.clone().add(new THREE.Vector3(0, headHeight, 0));
+
+				// 1. Aplicar rotación Horizontal (YAW) al personaje
+				object.rotation.y = yaw;
+
+				// 2. Aplicar la posición de la cámara (en la cabeza del personaje)
+				camera.position.copy(cameraPosition);
+
+				// 3. Aplicar las rotaciones PITCH y YAW
+				camera.rotation.order = 'YXZ';
+				camera.rotation.y = yaw;
+				// Aplicamos el pitch y le RESTAMOS el recoil vertical
+				camera.rotation.x = pitch - recoilVertical;
+				camera.rotation.z = 0;
+			}
+			else {
+				// Modo de Tercera Persona (OrbitControls)
+				const cameraTarget = object.position.clone();
+				cameraTarget.y += 100;
+				controls.target.copy(cameraTarget);
+
+				controls.enabled = true;
+				controls.update();
+
+				if (isPointerLocked) document.exitPointerLock();
+			}
+			// ---------------------------------------------------------------------
+
+			// Render y estadísticas
+			renderer.render(scene, camera);
+			stats.update();
+		}
+
+		function doDash(directionVec) {
+			if (!object || !canDash) return;
+
+			canDash = false;
+
+			// Animación del dash (usa "run" o una especial si tienes)
+			playAnimation(animations.run, false);
+
+			// Aplicar desplazamiento instantáneo
+			object.position.add(directionVec.multiplyScalar(dashDistance));
+
+			// Cooldown de dash
+			setTimeout(() => {
+				canDash = true;
+				if (currentAction) currentAction.stop(); // detener la animación tras el dash
+			}, dashCooldown * 1000);
+		}
+
+		function playAnimation(clip, loop = true) {
+			if (!mixer || !clip) return;
+
+			// Detén cualquier animación previa
+			if (currentAction) {
+				currentAction.fadeOut(0.2);
+			}
+
+			const newAction = mixer.clipAction(clip);
+			newAction.reset();
+			newAction.setLoop(loop ? THREE.LoopRepeat : THREE.LoopOnce);
+			newAction.clampWhenFinished = false;
+			newAction.fadeIn(0.2).play();
+
+			currentAction = newAction;
+		}
+
+
+		function toggleDanceMenu() {
+			const menu = document.getElementById('danceMenu');
+			if (menu.style.display === 'none') {
+				menu.innerHTML = '';
+				animations.dances.forEach((anim, i) => {
+					const btn = document.createElement('button');
+					btn.textContent = 'Baile ' + (i + 1);
+					btn.style.margin = '5px';
+					btn.onclick = () => {
+						playAnimation(anim, true);
+						menu.style.display = 'none';
+					};
+					menu.appendChild(btn);
+				});
+				menu.style.display = 'flex';
+			} else {
+				menu.style.display = 'none';
+			}
+		}
+		// ESCENARIO
+		function crearSuelo() {
+			// === SUELO ===
+			const sueloGeometry = new THREE.PlaneGeometry(5000, 5000);
+			const sueloMaterial = new THREE.MeshStandardMaterial({ color: 0x5c4a2f });
+			const suelo = new THREE.Mesh(sueloGeometry, sueloMaterial);
+			suelo.rotation.x = -Math.PI / 2;
+			suelo.receiveShadow = true;
+			scene.add(suelo);
+
+			// === COSTALES ===
+			const costales = [];
+			const geometry = new THREE.BoxGeometry(50, 50, 50);
+			geometry.translate(0, 0.35, 0);
+
+			// deformar un poco para que no sean cubos perfectos
+			const pos = geometry.attributes.position;
+			for (let i = 0; i < pos.count; i++) {
+				pos.setY(i, pos.getY(i) + (Math.random() - 0.5) * 0.1);
+				pos.setX(i, pos.getX(i) + (Math.random() - 0.5) * 0.05);
+			}
+
+			// material tipo costal marrón
+			const material = new THREE.MeshStandardMaterial({
+				color: 0x8b6b3b,
+				roughness: 0.9,
+				metalness: 0.1
+			});
+
+			// primera fila
+			const offsetZ = -50; // delante del personaje
+
+			for (let i = 0; i < 8; i++) {
+				const costal = new THREE.Mesh(geometry, material);
+				costal.position.set(i * 6 - 25, 2.5, offsetZ); // más separados y elevados un poco
+				costal.castShadow = true;
+				costal.receiveShadow = true;
+				scene.add(costal);
+				costales.push(costal);
+			}
+
+			// segunda fila encima
+			for (let i = 0; i < 8; i++) {
+				const costal = new THREE.Mesh(geometry, material);
+				costal.position.set(i * 6 - 25, 2.5, offsetZ); // más separados y elevados un poco
+				costal.castShadow = true;
+				costal.receiveShadow = true;
+				scene.add(costal);
+				costales.push(costal);
+			}
+
+			const pointLight = new THREE.PointLight(0xffddaa, 2, 300);
+			pointLight.position.set(0, 100, -50);
+			scene.add(pointLight);
+
+		}
+
+	</script>
+
+</body>
+
+</html>
